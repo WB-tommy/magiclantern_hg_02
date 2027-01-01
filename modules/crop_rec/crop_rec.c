@@ -2400,6 +2400,7 @@ static uint32_t HIV_Vertical_Address_hook = 0; // LVx5_StartPreproPath, sets HIV
  * 0xC0F11A8C: ratio, in << 16 | out (1032 * out / in = width)
  * 0xC0F11A90: h = floor(log2(out - 1)), h << 16 | round(2^(h + 10) / out) */
 int is_LCD_Output();
+void SetAspectRatioCorrectionValues();
 #define ON_1620p_x5 (CROP_PRESET_MENU == CROP_PRESET_1X1 && crop_preset == CROP_PRESET_1X1 && CROP_1620p && \
                      PathDriveMode->zoom == 5)
 
@@ -2411,6 +2412,17 @@ int is_LCD_Output();
 #define L43_HELPER 0x60333
 #define L43_SKIP   (1440 - 2 * L43_W)
 #define L43_SHIFT  (720 - L43_W)               // bytes: (720 - width) / 2 px * 2
+
+/* 1080i HDMI: 1440x1080 in FULL, 1176x880 in INFO, instead of 1620 / 1320 wide. Buffer lines are 3840 bytes. */
+#define H43_ON     (ON_1620p_x5 && (PathDriveMode->OutputType == 3 || PathDriveMode->OutputType == 4))
+#define H43_FULL   (PathDriveMode->OutputType == 3)
+#define H43_W      (H43_FULL ? 1440 : 1176)
+#define H43_LINES  (H43_FULL ? 540 : 440)
+#define H43_RATIO  (H43_FULL ? 0x2B003C : 0x2B0031)                    // 43/60 : 43/49
+#define H43_HELPER (H43_FULL ? 0x50222 : 0x5029D)
+#define H43_SIZE   (((H43_LINES - 1) << 16) + H43_W - 1)               // 0xC0F11450
+#define H43_SKIP   (3840 - 2 * H43_W)
+#define H43_SHIFT  (H43_FULL ? (1920 - 1440) : 24 * 3840 + (1920 - 1176)) // bytes; (1920 - W) / 2 px * 2
 
 static inline uint32_t reg_override_1X1(uint32_t reg, uint32_t old_val)
 {
@@ -2597,6 +2609,7 @@ static inline uint32_t reg_override_1X1(uint32_t reg, uint32_t old_val)
         YUV_HD_S_H    = 0x1050220 + reg_YUV_HD_S_H; //+ 50
         YUV_HD_S_V    = 0x1050262 + reg_YUV_HD_S_V;   // 1620 -> ~693 lines, same fill as 1440p
 
+        /* fallback for the output types SetAspectRatioCorrectionValues() does not handle */
         YUV_LV_Buf = 0x1B505A0;
         YUV_LV_S_V = 0x10501B2;
         if (is_LCD_Output())
@@ -2604,6 +2617,7 @@ static inline uint32_t reg_override_1X1(uint32_t reg, uint32_t old_val)
             YUV_LV_Buf = L43_ON ? 0x1DF0000 + 2 * L43_W : 0x1DF05A0;      // 480 lines; Canon default is 720 px
             YUV_LV_S_V = 0x1E002B;                                        // Canon x5 LCD default: 688 -> 480
         }
+        else SetAspectRatioCorrectionValues();   // 1440-byte lines fit the LCD only; read the live output type
         //EngDrvOutLV(0xC0F11A8C, 0x1E0038);
                         
         Black_Bar     = 2;
@@ -3892,6 +3906,17 @@ static void FAST engio_write_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
             }
         }
 
+        if (H43_ON)
+        {
+            switch (reg)
+            {
+                case 0xC0F11A8C: *(buf+1) = H43_RATIO;                            break;
+                case 0xC0F11A90: *(buf+1) = H43_HELPER;                           break;
+                case 0xC0F11A98: *(buf+1) = H43_W - 1;                            break;
+                case 0xC0F11450: *(buf+1) = H43_SIZE;                             break;
+                case 0xC0F04218: *(buf+1) = H43_SKIP;                             break;
+            }
+        }
     }
 }
 
@@ -4252,6 +4277,19 @@ void CheckPreviewRegsValuesAndForce()
             EngDrvOutLV(0xC0F04218, L43_SKIP);
         }
 
+    if (H43_ON &&
+       (shamem_read(0xC0F11A8C) != (uint32_t) H43_RATIO     ||
+        shamem_read(0xC0F11A90) != (uint32_t) H43_HELPER    ||
+        shamem_read(0xC0F11A98) != (uint32_t) (H43_W - 1)   ||
+        shamem_read(0xC0F11450) != (uint32_t) H43_SIZE      ||
+        shamem_read(0xC0F04218) != (uint32_t) H43_SKIP))
+        {
+            EngDrvOutLV(0xC0F11A8C, H43_RATIO);
+            EngDrvOutLV(0xC0F11A90, H43_HELPER);
+            EngDrvOutLV(0xC0F11A98, H43_W - 1);
+            EngDrvOutLV(0xC0F11450, H43_SIZE);
+            EngDrvOutLV(0xC0F04218, H43_SKIP);
+        }
 }
 
 // 0xC0F04908 register sets EDMAC#9 address, I think it holds darkframe subtraction data, change it to photo mode address (use darkframe data from photo mode)
@@ -4313,6 +4351,7 @@ static uint32_t NewClearVal   = 0; // new clear value, should be same as width f
 int GetShiftValue()
 {
     if (L43_ON) return L43_SHIFT;
+    if (H43_ON) return H43_SHIFT;
 
     if (CROP_PRESET_MENU == CROP_PRESET_1X1)
     {
@@ -4516,6 +4555,8 @@ void SetAspectRatioCorrectionValues()
         if (is_1080i_Info_Output()){ YUV_LV_Buf = 0x1B70A50; YUV_LV_S_V = 0x370056;}
     }
 
+    /* 1620p 4:3 on 1080i: narrower write, same lines (S_V stays as set above) */
+    if (H43_ON) YUV_LV_Buf = ((H43_LINES - 1) << 16) + 2 * H43_W;
 }
 
 static void FAST PATH_SelectPathDriveMode_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
@@ -4644,7 +4685,7 @@ static void FAST PATH_SelectPathDriveMode_hook(uint32_t* regs, uint32_t* stack, 
     
     if (crop_preset_1x1_res == 6)    // CROP_1620p
     {
-        Shift_Preview = L43_ON ? 1 : 0;
+        Shift_Preview = (L43_ON || H43_ON) ? 1 : 0;
         Clear_Artifacts = 1;
         EDMAC_9_Vertical_Change = 0;
     }
