@@ -2395,6 +2395,23 @@ static uint32_t Clear_Vram_x5_HDMI_1080i_Info = 0;
 static uint32_t HIV_Vertical_Photo_Address = 0;
 static uint32_t HIV_Vertical_Address_hook = 0; // LVx5_StartPreproPath, sets HIV address for RAW_V
 
+/* 1620p is a 4:3 raw frame, but Canon's x5 preview scales 1032 px to the width of a 3:2 picture.
+ * So scale to a narrower picture, skip the rest of each buffer line and shift it to the centre.
+ * 0xC0F11A8C: ratio, in << 16 | out (1032 * out / in = width)
+ * 0xC0F11A90: h = floor(log2(out - 1)), h << 16 | round(2^(h + 10) / out) */
+int is_LCD_Output();
+#define ON_1620p_x5 (CROP_PRESET_MENU == CROP_PRESET_1X1 && crop_preset == CROP_PRESET_1X1 && CROP_1620p && \
+                     PathDriveMode->zoom == 5)
+
+/* LCD: 640x480 in the middle of 720x480 is 4:3. Buffer lines are 1440 bytes (2 per pixel).
+ * Values follow Canon's x5 NTSC table. */
+#define L43_ON     (ON_1620p_x5 && is_LCD_Output())
+#define L43_W      640
+#define L43_RATIO  0x500081                    // 80/129
+#define L43_HELPER 0x60333
+#define L43_SKIP   (1440 - 2 * L43_W)
+#define L43_SHIFT  (720 - L43_W)               // bytes: (720 - width) / 2 px * 2
+
 static inline uint32_t reg_override_1X1(uint32_t reg, uint32_t old_val)
 {
     if (CROP_2_5K)
@@ -2578,11 +2595,15 @@ static inline uint32_t reg_override_1X1(uint32_t reg, uint32_t old_val)
         Preview_V_Recover = 22;
         
         YUV_HD_S_H    = 0x1050220 + reg_YUV_HD_S_H; //+ 50
-        YUV_HD_S_V    = 0x1050240 + reg_YUV_HD_S_V;
-        
-        //doktorkrek suggestion
+        YUV_HD_S_V    = 0x1050262 + reg_YUV_HD_S_V;   // 1620 -> ~693 lines, same fill as 1440p
+
         YUV_LV_Buf = 0x1B505A0;
         YUV_LV_S_V = 0x10501B2;
+        if (is_LCD_Output())
+        {
+            YUV_LV_Buf = L43_ON ? 0x1DF0000 + 2 * L43_W : 0x1DF05A0;      // 480 lines; Canon default is 720 px
+            YUV_LV_S_V = 0x1E002B;                                        // Canon x5 LCD default: 688 -> 480
+        }
         //EngDrvOutLV(0xC0F11A8C, 0x1E0038);
                         
         Black_Bar     = 2;
@@ -3856,6 +3877,21 @@ static void FAST engio_write_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
                 case 0xC0F04210: *(buf+1) = YUV_LV_Buf;                           break;
             }
         }
+
+        if (L43_ON)
+        {
+            switch (reg)
+            {
+                case 0xC0F11A8C: *(buf+1) = L43_RATIO;                            break;
+                case 0xC0F11A90: *(buf+1) = L43_HELPER;                           break;
+                case 0xC0F11A98: *(buf+1) = L43_W - 1;                            break;
+                case 0xC0F11ADC: *(buf+1) = 0x2AF0000 + L43_W - 1;                break;
+                case 0xC0F11450: *(buf+1) = 0x1DF0000 + L43_W - 1;                break;
+                case 0xC0F11590: *(buf+1) = 0x1DF0000 + L43_W - 1;                break;
+                case 0xC0F04218: *(buf+1) = L43_SKIP;                             break;
+            }
+        }
+
     }
 }
 
@@ -4197,6 +4233,25 @@ void CheckPreviewRegsValuesAndForce()
             EngDrvOutLV(0xC0F11ACC, YUV_LV_S_V);
             EngDrvOutLV(0xC0F04210, YUV_LV_Buf);
         }
+
+    if (L43_ON &&
+       (shamem_read(0xC0F11A8C) != (uint32_t) L43_RATIO                   ||
+        shamem_read(0xC0F11A90) != (uint32_t) L43_HELPER                  ||
+        shamem_read(0xC0F11A98) != (uint32_t) (L43_W - 1)                 ||
+        shamem_read(0xC0F11ADC) != (uint32_t) (0x2AF0000 + L43_W - 1)     ||
+        shamem_read(0xC0F11450) != (uint32_t) (0x1DF0000 + L43_W - 1)     ||
+        shamem_read(0xC0F11590) != (uint32_t) (0x1DF0000 + L43_W - 1)     ||
+        shamem_read(0xC0F04218) != (uint32_t) L43_SKIP))
+        {
+            EngDrvOutLV(0xC0F11A8C, L43_RATIO);
+            EngDrvOutLV(0xC0F11A90, L43_HELPER);
+            EngDrvOutLV(0xC0F11A98, L43_W - 1);
+            EngDrvOutLV(0xC0F11ADC, 0x2AF0000 + L43_W - 1);
+            EngDrvOutLV(0xC0F11450, 0x1DF0000 + L43_W - 1);
+            EngDrvOutLV(0xC0F11590, 0x1DF0000 + L43_W - 1);
+            EngDrvOutLV(0xC0F04218, L43_SKIP);
+        }
+
 }
 
 // 0xC0F04908 register sets EDMAC#9 address, I think it holds darkframe subtraction data, change it to photo mode address (use darkframe data from photo mode)
@@ -4257,6 +4312,8 @@ static uint32_t NewClearVal   = 0; // new clear value, should be same as width f
 
 int GetShiftValue()
 {
+    if (L43_ON) return L43_SHIFT;
+
     if (CROP_PRESET_MENU == CROP_PRESET_1X1)
     {
         switch (crop_preset_1x1_res)
@@ -4458,6 +4515,7 @@ void SetAspectRatioCorrectionValues()
         if (is_1080i_Full_Output()){ YUV_LV_Buf = 0x21B0CA8; YUV_LV_S_V = 0x8700AC;}
         if (is_1080i_Info_Output()){ YUV_LV_Buf = 0x1B70A50; YUV_LV_S_V = 0x370056;}
     }
+
 }
 
 static void FAST PATH_SelectPathDriveMode_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
@@ -4586,7 +4644,7 @@ static void FAST PATH_SelectPathDriveMode_hook(uint32_t* regs, uint32_t* stack, 
     
     if (crop_preset_1x1_res == 6)    // CROP_1620p
     {
-        Shift_Preview = 0;
+        Shift_Preview = L43_ON ? 1 : 0;
         Clear_Artifacts = 1;
         EDMAC_9_Vertical_Change = 0;
     }
