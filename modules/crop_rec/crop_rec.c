@@ -16,6 +16,7 @@
 #include "../mlv_lite/mlv_lite.h"
 #include "../dual_iso/dual_iso.h"
 #include "histogram.h"
+#include "eosm_gmt.h"
 
 #undef CROP_DEBUG
 
@@ -102,6 +103,7 @@ static int crop_preset_1x3_res = 0;
 
 static CONFIG_INT("crop.preset_3x3", crop_preset_3x3_res_menu, 1);
 static int crop_preset_3x3_res = 0;
+/* EOS M menu: 0 = High FPS, otherwise native 3x3 (replaces the x5-based 1080p sub-presets) */
 #define High_FPS       (crop_preset_3x3_res == 0)
 #define mv1080         (crop_preset_3x3_res == 1)
 #define mv1080_3_2        (crop_preset_3x3_res == 2)
@@ -117,7 +119,8 @@ CONFIG_INT("crop.button_SET",       SET_button, 6);
 static CONFIG_INT("crop.button_H-Shutter", Half_Shutter, 2);
 CONFIG_INT("crop.button_INFO",      INFO_button, 6);
 CONFIG_INT("crop.arrows_U_D",       Arrows_U_D, 1);
-CONFIG_INT("crop.more_hacks",       more_hacks, 1);
+static CONFIG_INT("crop.more_hacks",       more_hacks_setting, 1);
+int more_hacks = 1; /* read by mlv_lite; 0 in native 3x3, so AeWb keeps running for AF */
 static CONFIG_INT("crop.arrows_L_R",       Arrows_L_R, 0);
 
 enum crop_preset {
@@ -151,7 +154,10 @@ static enum crop_preset crop_preset = 0;
 static enum crop_preset * crop_presets = 0;
 
 /* current menu selection (*/
-#define CROP_PRESET_MENU crop_presets[crop_preset_index]
+/* Native 3x3 is Canon's own x1 mode, so the rest of crop_rec sees OFF while it is
+ * selected, and until Canon's standby state is restored after leaving it. */
+#define NATIVE_3X3_SELECTED (is_EOSM && crop_presets[crop_preset_index] == CROP_PRESET_3X3 && crop_preset_3x3_res_menu != 0)
+#define CROP_PRESET_MENU ((NATIVE_3X3_SELECTED || gmt_applied) ? CROP_PRESET_OFF : crop_presets[crop_preset_index])
 
 /* menu choices for 5D3 */
 static enum crop_preset crop_presets_5d3[] = {
@@ -5416,10 +5422,10 @@ static struct menu_entry crop_rec_menu[] =
                 .name       = "Preset:  ",  // CROP_PRESET_3X3
                 .priv       = &crop_preset_3x3_res_menu,
                 .update     = crop_preset_3x3_res_update,
-                .max        = 2,
-                .choices    = CHOICES("High FPS", "1080p", "1080p 3:2"),
-                .help       = "HFR: High framerate and regular HD1080p modes.\n"
-                              "Enable 1080p video mode from Canon.",
+                .max        = 1,
+                .choices    = CHOICES("High FPS", "Native 1080p AF"),
+                .help       = "Native: Canon 3x3 with AF, 1736x1160. Set Canon to 1080p 24.\n"
+                              "High FPS: x5 presets. Enable 1080p video mode from Canon.",
                 .shidden    = 1,
             },
             /*
@@ -5922,7 +5928,7 @@ static struct menu_entry customize_buttons_menu[] =
                 .name     = "More_hacks",
                 .max      = 1,
                 .choices  = CHOICES("OFF", "Allow"),
-                .priv     = &more_hacks,
+                .priv     = &more_hacks_setting,
                 .help     = "More hacks always allowed",
             },
             /* not working with eosm
@@ -6073,6 +6079,180 @@ int check_if_settings_changed()
     return 0;
 }
 
+/* Native 3x3 keeper, polled from shoot_task (from eosm3x3.c). Canon re-applies its 1/5 standby
+ * set after recording and on movie setting changes; put ours back once Canon is idle. */
+#define NATIVE_3X3_MAX_TRIES 10
+
+/* Returns 1 on the poll where gmt_applied drops, i.e. the selected preset stops being masked. */
+static int native_3x3_keeper()
+{
+    static int x1_done = 0;     /* selection state for which x1 was already forced */
+    static int restoring = 0;   /* restore posted, waiting for Canon to be idle */
+    static int stable = 0;
+    static int last_action = 0; /* 1 force, 2 restore */
+    static int last_ms = 0;
+    static int tries = 0;
+    static int gave_up = 0;
+    static const char * why = 0;
+
+    int selected = NATIVE_3X3_SELECTED;
+
+    if (!selected && !gmt_applied)
+    {
+        x1_done = restoring = tries = gave_up = 0;
+        return 0;
+    }
+
+    /* never switch anything outside movie LiveView; on return, force x1 and retry again */
+    if (!lv || !is_movie_mode())
+    {
+        x1_done = -1;
+        stable = tries = gave_up = 0;
+        return 0;
+    }
+
+    /* nor in the menu or while recording */
+    if (gui_menu_shown() || !NOT_RECORDING)
+    {
+        stable = 0;
+        return 0;
+    }
+
+    /* on entering and on leaving (the zoom button may be broken) */
+    if (x1_done != selected)
+    {
+        if (lv_dispsize != 1) set_zoom(1);
+        x1_done = selected;
+        return 0;
+    }
+
+    uint32_t g = eosm_gmt_get();
+    if (!g || lv_dispsize != 1)
+    {
+        stable = 0;
+        return 0;
+    }
+
+    /* AF owns the movie block until it stops */
+    if (MEM(g + GMT_AFCROP_FRAME) != GMT_AFCROP_NONE)
+    {
+        stable = 0;
+        return 0;
+    }
+
+    int released = 0;
+
+    if (restoring)
+    {
+        /* release only when Canon is idle again; there is no timeout release */
+        int elapsed = get_ms_clock() - last_ms;
+        if (elapsed > 500 && !eosm_gmt_busy_reason(g))
+        {
+            /* if the real block still holds 1/3 or RecMovie, restore again */
+            if (MEM(g + GMT_SLOT2_RECMOVIE) == 1 || (MEM(g + GMT_SLOT2_S) == 0 && MEM(FRD_DOWN_S) == 1))
+                restoring = 0;
+            else
+                released = 1;
+        }
+        else if (elapsed > 10000 && !gave_up)
+        {
+            NotifyBox(5000, "3x3 not restored, restart camera.");
+            gave_up = 1;
+        }
+    }
+    else
+    {
+        uint32_t ns = MEM(FRD_NORMAL_S), nf = MEM(FRD_NORMAL_FRAME), nr = MEM(FRD_NORMAL_R);
+        uint32_t s = MEM(g + GMT_SLOT2_S);
+        uint32_t rec_movie = MEM(g + GMT_SLOT2_RECMOVIE);
+
+        /* Rec_HD is only selected for 1080p at 30/25/24 fps */
+        int want = selected && ns == 0 && nr == 0 && nf >= 2 && nf <= 4 &&
+                   MEM(g + GMT_SLOT2_DZ) == 0;
+
+        int have = s == ns && MEM(g + GMT_SLOT2_FRAME) == nf &&
+                   MEM(g + GMT_SLOT2_R) == nr && rec_movie == 1;
+
+        int action = 0;
+        if (want)
+        {
+            if (have && !gmt_unposted)
+            {
+                if (eosm_gmt_install_hooks())
+                {
+                    gmt_applied = 1;
+                    tries = gave_up = 0;
+                }
+                else if (!gave_up)
+                {
+                    NotifyBox(5000, "Native 3x3: hook failed.");
+                    gave_up = 1;
+                }
+            }
+            else if (!gave_up)
+            {
+                action = 1;
+            }
+        }
+        else if (gmt_applied)
+        {
+            /* judged from the real block, so a pending restore ends if Canon resets it first */
+            if (gmt_unposted || rec_movie == 1 || (s == 0 && MEM(FRD_DOWN_S) == 1))
+            {
+                action = 2;
+            }
+            else if (!eosm_gmt_busy_reason(g))
+            {
+                /* Canon already left the state by itself (e.g. after a recording) */
+                released = 1;
+            }
+        }
+
+        if (action)
+        {
+            /* the same request must hold for a few polls, and not more often than once a second */
+            if (action != last_action)
+            {
+                last_action = action;
+                stable = tries = gave_up = 0;
+            }
+            if (++stable < 4) return 0;
+            if (get_ms_clock() - last_ms < 1000) return 0;
+
+            if (tries >= NATIVE_3X3_MAX_TRIES)
+            {
+                /* a failed restore keeps gmt_applied, so no x5 preset runs on top of our state */
+                if (!gave_up)
+                {
+                    NotifyBox(5000, "%s\n%s", action == 1 ? "Native 3x3 did not start, reselect it."
+                                                         : "3x3 not restored, restart camera.", why ? why : "");
+                    gave_up = 1;
+                }
+                return 0;
+            }
+
+            int ok = eosm_gmt_apply(action == 1, action == 1, &why);
+
+            last_ms = get_ms_clock();
+            stable = 0;
+            tries++;
+
+            if (action == 2 && ok) restoring = 1;
+        }
+        else
+        {
+            stable = 0;
+        }
+    }
+
+    if (released)
+    {
+        gmt_applied = gmt_unposted = af_left_1_3 = 0;
+        restoring = stable = tries = gave_up = 0;
+    }
+    return released;
+}
+
 /* when closing ML menu, check whether we need to refresh the LiveView */
 static unsigned int crop_rec_polling_cbr(unsigned int unused)
 {
@@ -6087,8 +6267,19 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
         module_send_keypress(MODULE_KEY_PRESS_SET);
         submenu = 0;
     }
+    int released = is_EOSM && native_3x3_keeper();
+    more_hacks = (NATIVE_3X3_SELECTED || gmt_applied) ? 0 : more_hacks_setting;
+
     /* also check at startup */
     static int lv_dirty = 1;
+
+    /* the preset was masked until now: refresh first (next poll), only then force x5 / AF mode */
+    if (released)
+    {
+        lv_dirty = 1;
+        settings_changed = 1;
+        return CBR_RET_CONTINUE;
+    }
 
     int menu_shown = gui_menu_shown();
     if (lv && menu_shown)
@@ -6847,6 +7038,12 @@ int raw_lv_settings_still_valid()
 
 static unsigned int raw_info_update_cbr(unsigned int unused)
 {
+    /* native 3x3: core raw.c assumes 1/5 (skipping 4) in x1 standby */
+    if (eosm_raw_1_3 && lv_dispsize == 1 && !video_mode_crop && !RECORDING_H264)
+    {
+        raw_capture_info.skipping_y = 2;
+    }
+
     if (patch_active)
     {
         /* not implemented yet */
@@ -7209,6 +7406,7 @@ static unsigned int crop_rec_init()
             crop_rec_menu[0].children[2].max = 0;
             crop_preset_3x3_res_menu = 0;
         }
+        else if (crop_preset_3x3_res_menu > 1) crop_preset_3x3_res_menu = 1; /* old "1080p 3:2" */
     }
 
     menu_add("Movie", movie_menu_fps, COUNT(movie_menu_fps));
@@ -7252,7 +7450,7 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(tapdisp)
     MODULE_CONFIG(Arrows_L_R)
     MODULE_CONFIG(Arrows_U_D)
-    MODULE_CONFIG(more_hacks)
+    MODULE_CONFIG(more_hacks_setting)
 MODULE_CONFIGS_END()
 
 MODULE_CBRS_START()
